@@ -164,19 +164,48 @@ function createApi(pool) {
       // Keep haversine fallback — still a valid dummy quote.
     }
 
-    // Dummy nearby fleet around the pickup pin (Rapido-style scatter).
-    const nearbyOffsets = [
-      { dLat: 0.0007, dLng: 0.00015 },
-      { dLat: 0.00035, dLng: 0.00075 },
-      { dLat: -0.0002, dLng: 0.00085 },
-      { dLat: -0.00065, dLng: 0.0003 },
-      { dLat: -0.00045, dLng: -0.00055 },
-      { dLat: 0.00025, dLng: -0.0007 },
-    ];
-    const nearbyVehicles = nearbyOffsets.map((o, i) => ({
-      id: `near-${i + 1}`,
-      lat: from.lat + o.dLat,
-      lng: from.lng + o.dLng,
+    // Nearby available fleet snapped onto real roads around pickup (not buildings).
+    const nearbyVehicles = [];
+    const bearings = [20, 70, 115, 165, 210, 260];
+    const cosLat = Math.cos((from.lat * Math.PI) / 180);
+    await Promise.all(bearings.map(async (deg, i) => {
+      const rad = (deg * Math.PI) / 180;
+      const distKm = 0.07 + (i % 3) * 0.035;
+      const dest = {
+        lat: from.lat + (distKm / 111.32) * Math.cos(rad),
+        lng: from.lng + (distKm / (111.32 * Math.max(cosLat, 0.2))) * Math.sin(rad),
+      };
+      try {
+        const url = `https://router.project-osrm.org/route/v1/driving/${from.lng},${from.lat};${dest.lng},${dest.lat}?overview=full&geometries=geojson`;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 5000);
+        try {
+          const upstream = await fetch(url, {
+            headers: { Accept: 'application/json', 'User-Agent': 'ManaPrayanam/1.0' },
+            signal: controller.signal,
+          });
+          if (!upstream.ok) throw new Error('osrm');
+          const data = await upstream.json();
+          const coords = data?.routes?.[0]?.geometry?.coordinates;
+          if (!coords?.length) throw new Error('empty');
+          const idx = Math.max(1, Math.min(coords.length - 1, Math.floor(coords.length * (0.45 + (i % 3) * 0.12))));
+          const [lng, lat] = coords[idx];
+          const prev = coords[Math.max(0, idx - 1)];
+          let bearing = (Math.atan2(lng - prev[0], lat - prev[1]) * 180) / Math.PI;
+          bearing = ((bearing % 360) + 360) % 360;
+          if (bearing > 90 && bearing < 270) bearing = (bearing + 180) % 360;
+          nearbyVehicles.push({ id: `near-${i + 1}`, lat, lng, bearing });
+        } finally {
+          clearTimeout(timer);
+        }
+      } catch {
+        nearbyVehicles.push({
+          id: `near-${i + 1}`,
+          lat: dest.lat,
+          lng: dest.lng,
+          bearing: deg,
+        });
+      }
     }));
 
     res.json({
@@ -186,7 +215,6 @@ function createApi(pool) {
       durationMin: Math.max(2, Math.round(durationSec / 60)),
       geometry,
       nearbyVehicles,
-      // keep old key for a release — same pickup-cluster points
       nearbyBikes: nearbyVehicles,
       quotes: {
         bike: fareFor('bike', distanceKm),
@@ -196,18 +224,38 @@ function createApi(pool) {
   });
 
   router.post('/rides', role('rider'), async (req, res) => {
-    const { pickup, destination } = req.body ?? {};
+    const { pickup, destination, vehicle } = req.body ?? {};
     if (!text(pickup, 300) || !text(destination, 300)) {
       return res.status(400).json({ error: 'Provide pickup and destination.' });
     }
-    const { rows } = await pool.query(`
-      WITH ride AS (
-        INSERT INTO public.rides (rider_id, pickup, destination) VALUES ($1, $2, $3) RETURNING *
-      ), event AS (
-        INSERT INTO public.ride_status_history (ride_id, actor_id, status) SELECT id, $1, status FROM ride
-      )
-      SELECT * FROM ride
-    `, [req.user.id, pickup.trim(), destination.trim()]);
+    const vehicleType = vehicle === 'auto' ? 'auto' : vehicle === 'bike' ? 'bike' : null;
+    const startOtp = String(Math.floor(1000 + Math.random() * 9000));
+    let rows;
+    try {
+      ({ rows } = await pool.query(`
+        WITH ride AS (
+          INSERT INTO public.rides (rider_id, pickup, destination, start_otp, vehicle_type)
+          VALUES ($1, $2, $3, $4, $5) RETURNING *
+        ), event AS (
+          INSERT INTO public.ride_status_history (ride_id, actor_id, status) SELECT id, $1, status FROM ride
+        )
+        SELECT * FROM ride
+      `, [req.user.id, pickup.trim(), destination.trim(), startOtp, vehicleType]));
+    } catch (err) {
+      // Pre-migration servers: create ride without otp columns, still return OTP in response
+      if (err?.code !== '42703') throw err;
+      ({ rows } = await pool.query(`
+        WITH ride AS (
+          INSERT INTO public.rides (rider_id, pickup, destination) VALUES ($1, $2, $3) RETURNING *
+        ), event AS (
+          INSERT INTO public.ride_status_history (ride_id, actor_id, status) SELECT id, $1, status FROM ride
+        )
+        SELECT * FROM ride
+      `, [req.user.id, pickup.trim(), destination.trim()]));
+      rows[0] = { ...rows[0], start_otp: startOtp, vehicle_type: vehicleType };
+    }
+    if (!rows[0].start_otp) rows[0].start_otp = startOtp;
+    if (vehicleType && !rows[0].vehicle_type) rows[0].vehicle_type = vehicleType;
     res.status(201).json(rows[0]);
   });
 

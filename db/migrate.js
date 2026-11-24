@@ -16,7 +16,7 @@ async function migrate() {
           applied_at timestamptz NOT NULL DEFAULT now()
         )
       `);
-      const versions = ['001_initial', '002_customer_signup'];
+      const versions = ['001_initial', '002_customer_signup', '003_ride_otp'];
       let changed = false;
       for (const version of versions) {
         const applied = await client.query('SELECT 1 FROM public.schema_migrations WHERE version = $1', [version]);
