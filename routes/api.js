@@ -1,6 +1,7 @@
 const express = require('express');
 const { addCustomerAuth } = require('./customer-auth');
 const { addCoupons, normalizeCode, validCode } = require('./coupons');
+const { addRideLifecycle } = require('./ride-lifecycle');
 const { createHash, randomBytes, scrypt, timingSafeEqual } = require('node:crypto');
 const { promisify } = require('node:util');
 
@@ -61,6 +62,7 @@ function createApi(pool) {
   }
 
   const { bookPriced, saveQuote } = addCoupons(router, pool, { role, uuid });
+  addRideLifecycle(router, pool, { role, uuid });
 
   router.get('/auth/me', (req, res) => res.json(req.user));
   router.post('/auth/logout', async (req, res) => {
@@ -243,7 +245,10 @@ function createApi(pool) {
   });
 
   router.post('/rides', role('rider'), async (req, res) => {
-    const { pickup, destination, vehicle, quoteId, couponCode, paymentMethod } = req.body ?? {};
+    const { pickup, destination, vehicle, quoteId, couponCode, paymentMethod, pickupCoords, dropCoords } = req.body ?? {};
+    if ((pickupCoords !== undefined && !isCoord(pickupCoords)) || (dropCoords !== undefined && !isCoord(dropCoords))) {
+      return res.status(400).json({ error: 'Invalid pickup or drop coordinates.' });
+    }
     if (!text(pickup, 300) || !text(destination, 300)) {
       return res.status(400).json({ error: 'Provide pickup and destination.' });
     }
@@ -263,7 +268,7 @@ function createApi(pool) {
       }
       const ride = await bookPriced(req, res, {
         pickup: pickup.trim(), destination: destination.trim(), vehicleType, startOtp,
-        quoteId, couponCode: code, paymentMethod: payment,
+        quoteId, couponCode: code, paymentMethod: payment, pickupCoords, dropCoords,
       });
       if (ride) res.status(201).json(ride);
       return;
@@ -301,7 +306,8 @@ function createApi(pool) {
     const { rows } = await pool.query(`
       SELECT * FROM public.rides WHERE rider_id = $1 OR driver_id = $1 ORDER BY created_at DESC, id DESC
     `, [req.user.id]);
-    res.json(rows);
+    // The start OTP is the rider's secret: the driver must hear it from the rider.
+    res.json(rows.map((r) => (r.rider_id === req.user.id ? r : { ...r, start_otp: null })));
   });
 
   router.get('/rides/available', role('driver'), async (_req, res) => {
@@ -344,9 +350,19 @@ function createApi(pool) {
   });
 
   router.patch('/rides/:id/status', async (req, res) => {
-    const { status } = req.body ?? {};
+    const { status, otp } = req.body ?? {};
     if (!uuid(req.params.id) || !['in_progress', 'completed', 'cancelled'].includes(status)) {
       return res.status(400).json({ error: 'Provide a valid ride ID and status.' });
+    }
+    if (status === 'in_progress') {
+      // The driver can start the ride only with the OTP the rider tells them.
+      const { rows: [ride] } = await pool.query(
+        'SELECT start_otp FROM public.rides WHERE id = $1 AND driver_id = $2',
+        [req.params.id, req.user.id],
+      );
+      if (ride?.start_otp && String(otp ?? '').trim() !== ride.start_otp) {
+        return res.status(422).json({ error: 'Wrong OTP. Ask the rider for the 4-digit code.' });
+      }
     }
     const { rows } = await pool.query(`
       WITH ride AS (

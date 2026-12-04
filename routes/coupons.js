@@ -87,7 +87,7 @@ async function usageFor(db, couponId, userId) {
 
 async function loadQuote(db, quoteId, userId) {
   const { rows: [quote] } = await db.query(`
-    SELECT id, bike_fare_inr, auto_fare_inr FROM public.ride_quotes
+    SELECT id, bike_fare_inr, auto_fare_inr, distance_km FROM public.ride_quotes
     WHERE id = $1 AND rider_id = $2 AND expires_at > now()
   `, [quoteId, userId]);
   return quote ?? null;
@@ -154,7 +154,9 @@ function addCoupons(router, pool, { role, uuid }) {
    * Book with a saved quote (and optional coupon) in one transaction.
    * Returns the ride row, or sends an error response and returns null.
    */
-  async function bookPriced(req, res, { pickup, destination, vehicleType, startOtp, quoteId, couponCode, paymentMethod }) {
+  async function bookPriced(req, res, {
+    pickup, destination, vehicleType, startOtp, quoteId, couponCode, paymentMethod, pickupCoords, dropCoords,
+  }) {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
@@ -188,10 +190,12 @@ function addCoupons(router, pool, { role, uuid }) {
 
       const { rows: [ride] } = await client.query(`
         INSERT INTO public.rides
-          (rider_id, pickup, destination, start_otp, vehicle_type, fare_inr, discount_inr, payable_inr, coupon_id, payment_method)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *
+          (rider_id, pickup, destination, start_otp, vehicle_type, fare_inr, discount_inr, payable_inr, coupon_id,
+           payment_method, distance_km, pickup_lat, pickup_lng, drop_lat, drop_lng)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING *
       `, [req.user.id, pickup, destination, startOtp, vehicleType, fareInr, discountInr, fareInr - discountInr,
-        coupon?.id ?? null, paymentMethod]);
+        coupon?.id ?? null, paymentMethod, quote.distance_km,
+        pickupCoords?.lat ?? null, pickupCoords?.lng ?? null, dropCoords?.lat ?? null, dropCoords?.lng ?? null]);
       await client.query(
         'INSERT INTO public.ride_status_history (ride_id, actor_id, status) VALUES ($1, $2, $3)',
         [ride.id, req.user.id, ride.status],

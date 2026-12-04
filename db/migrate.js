@@ -16,7 +16,7 @@ async function migrate() {
           applied_at timestamptz NOT NULL DEFAULT now()
         )
       `);
-      const versions = ['001_initial', '002_customer_signup', '003_ride_otp', '004_coupons'];
+      const versions = ['001_initial', '002_customer_signup', '003_ride_otp', '004_coupons', '005_ride_lifecycle'];
       let changed = false;
       for (const version of versions) {
         const applied = await client.query('SELECT 1 FROM public.schema_migrations WHERE version = $1', [version]);
@@ -29,7 +29,7 @@ async function migrate() {
         }
       const expected = [
         'users', 'sessions', 'driver_profiles', 'vehicles', 'rides', 'ride_status_history', 'schema_migrations',
-        'ride_quotes', 'coupons', 'coupon_redemptions',
+        'ride_quotes', 'coupons', 'coupon_redemptions', 'ride_ratings',
       ];
       const tables = await client.query(
         "SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename = ANY($1) ORDER BY tablename",
