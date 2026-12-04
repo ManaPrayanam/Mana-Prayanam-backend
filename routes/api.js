@@ -1,5 +1,6 @@
 const express = require('express');
 const { addCustomerAuth } = require('./customer-auth');
+const { addCoupons, normalizeCode, validCode } = require('./coupons');
 const { createHash, randomBytes, scrypt, timingSafeEqual } = require('node:crypto');
 const { promisify } = require('node:util');
 
@@ -58,6 +59,8 @@ function createApi(pool) {
       ? next()
       : res.status(403).json({ error: 'This action is unavailable for your role.' });
   }
+
+  const { bookPriced, saveQuote } = addCoupons(router, pool, { role, uuid });
 
   router.get('/auth/me', (req, res) => res.json(req.user));
   router.post('/auth/logout', async (req, res) => {
@@ -139,7 +142,8 @@ function createApi(pool) {
       coordinates: [[from.lng, from.lat], [to.lng, to.lat]],
     };
 
-    try {
+    // Route and nearby-fleet lookups run at the same time (they don't depend on each other).
+    const routeTask = (async () => { try {
       const url = `https://router.project-osrm.org/route/v1/driving/${from.lng},${from.lat};${to.lng},${to.lat}?overview=full&geometries=geojson`;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 8000);
@@ -162,13 +166,13 @@ function createApi(pool) {
       }
     } catch {
       // Keep haversine fallback — still a valid dummy quote.
-    }
+    } })();
 
     // Nearby available fleet snapped onto real roads around pickup (not buildings).
     const nearbyVehicles = [];
     const bearings = [20, 70, 115, 165, 210, 260];
     const cosLat = Math.cos((from.lat * Math.PI) / 180);
-    await Promise.all(bearings.map(async (deg, i) => {
+    const nearbyTask = Promise.all(bearings.map(async (deg, i) => {
       const rad = (deg * Math.PI) / 180;
       const distKm = 0.07 + (i % 3) * 0.035;
       const dest = {
@@ -207,8 +211,26 @@ function createApi(pool) {
         });
       }
     }));
+    await Promise.all([routeTask, nearbyTask]);
+    // Bike / auto split for the app's map (same rule as the app: every 3rd is an auto).
+    nearbyVehicles.sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }));
+    nearbyVehicles.forEach((v, i) => { v.kind = i % 3 === 1 ? 'auto' : 'bike'; });
+
+    const quotes = {
+      bike: fareFor('bike', distanceKm),
+      auto: fareFor('auto', distanceKm),
+    };
+    // Save the fare so booking (and coupons) use the server's price.
+    let saved = null;
+    try {
+      saved = await saveQuote(pool, req.user.id, distanceKm, quotes);
+    } catch (err) {
+      console.error('quote not saved', err?.code ?? err?.message);
+    }
 
     res.json({
+      quoteId: saved?.id ?? null,
+      quoteExpiresAt: saved?.expires_at ?? null,
       pickup: from,
       drop: to,
       distanceKm: Math.round(distanceKm * 10) / 10,
@@ -216,20 +238,36 @@ function createApi(pool) {
       geometry,
       nearbyVehicles,
       nearbyBikes: nearbyVehicles,
-      quotes: {
-        bike: fareFor('bike', distanceKm),
-        auto: fareFor('auto', distanceKm),
-      },
+      quotes,
     });
   });
 
   router.post('/rides', role('rider'), async (req, res) => {
-    const { pickup, destination, vehicle } = req.body ?? {};
+    const { pickup, destination, vehicle, quoteId, couponCode, paymentMethod } = req.body ?? {};
     if (!text(pickup, 300) || !text(destination, 300)) {
       return res.status(400).json({ error: 'Provide pickup and destination.' });
     }
     const vehicleType = vehicle === 'auto' ? 'auto' : vehicle === 'bike' ? 'bike' : null;
     const startOtp = String(Math.floor(1000 + Math.random() * 9000));
+
+    // Priced booking: fare from the saved quote, optional coupon, payment method.
+    if (quoteId !== undefined || couponCode !== undefined) {
+      const code = couponCode == null || couponCode === '' ? null : normalizeCode(couponCode);
+      const payment = paymentMethod == null ? null : String(paymentMethod).toLowerCase();
+      if (!uuid(quoteId) || !vehicleType) {
+        return res.status(400).json({ error: 'Provide a valid quote and vehicle.' });
+      }
+      if (code !== null && !validCode(code)) return res.status(400).json({ error: 'Enter a valid coupon code.' });
+      if (payment !== null && !['cash', 'upi', 'card'].includes(payment)) {
+        return res.status(400).json({ error: 'Choose cash, UPI or card.' });
+      }
+      const ride = await bookPriced(req, res, {
+        pickup: pickup.trim(), destination: destination.trim(), vehicleType, startOtp,
+        quoteId, couponCode: code, paymentMethod: payment,
+      });
+      if (ride) res.status(201).json(ride);
+      return;
+    }
     let rows;
     try {
       ({ rows } = await pool.query(`
@@ -320,6 +358,11 @@ function createApi(pool) {
         ) RETURNING *
       ), event AS (
         INSERT INTO public.ride_status_history (ride_id, actor_id, status) SELECT id, $2, status FROM ride
+      ), coupon AS (
+        -- Completed ride uses the coupon up; a cancelled ride gives it back.
+        UPDATE public.coupon_redemptions
+        SET status = CASE WHEN $3 = 'completed' THEN 'used' ELSE 'released' END, updated_at = now()
+        WHERE ride_id IN (SELECT id FROM ride) AND $3 IN ('completed', 'cancelled') AND status = 'reserved'
       )
       SELECT * FROM ride
     `, [req.params.id, req.user.id, status]);
