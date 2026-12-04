@@ -2,6 +2,7 @@ const express = require('express');
 const { addCustomerAuth } = require('./customer-auth');
 const { addCoupons, normalizeCode, validCode } = require('./coupons');
 const { addRideLifecycle } = require('./ride-lifecycle');
+const { scheduleDemoAccept } = require('./demo-driver');
 const { createHash, randomBytes, scrypt, timingSafeEqual } = require('node:crypto');
 const { promisify } = require('node:util');
 
@@ -270,7 +271,10 @@ function createApi(pool) {
         pickup: pickup.trim(), destination: destination.trim(), vehicleType, startOtp,
         quoteId, couponCode: code, paymentMethod: payment, pickupCoords, dropCoords,
       });
-      if (ride) res.status(201).json(ride);
+      if (ride) {
+        res.status(201).json(ride);
+        scheduleDemoAccept(pool, ride); // test driver (only when ENABLE_DEMO_DRIVER=true)
+      }
       return;
     }
     let rows;
@@ -300,6 +304,7 @@ function createApi(pool) {
     if (!rows[0].start_otp) rows[0].start_otp = startOtp;
     if (vehicleType && !rows[0].vehicle_type) rows[0].vehicle_type = vehicleType;
     res.status(201).json(rows[0]);
+    scheduleDemoAccept(pool, rows[0]); // test driver (only when ENABLE_DEMO_DRIVER=true)
   });
 
   router.get('/rides', async (req, res) => {
