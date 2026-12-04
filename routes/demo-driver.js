@@ -85,10 +85,47 @@ function scheduleDemoAccept(pool, ride) {
   const timer = setTimeout(() => {
     acceptAsDemo(pool, ride.id, ride.vehicle_type)
       .then((accepted) => { if (accepted) console.log(`demo driver accepted ride ${ride.id}`); })
-      .catch((error) => console.error('demo driver failed', error?.code ?? error?.message));
+      .catch((error) => console.error(`demo driver failed for ride ${ride.id} (${ride.vehicle_type})`, error?.code ?? error?.message));
   }, delayMs());
   timer.unref?.();
   return timer;
 }
 
-module.exports = { scheduleDemoAccept, acceptAsDemo, ensureDemoDriver };
+/**
+ * Safety net: every few seconds, accept any ride still waiting longer than the delay.
+ * Covers rides whose timer was lost (server restart, an error, another server process).
+ */
+async function sweepWaitingRides(pool) {
+  if (!enabled()) return 0;
+  const { rows } = await pool.query(`
+    SELECT id, vehicle_type FROM public.rides
+    WHERE status = 'requested'
+      AND created_at <= now() - make_interval(secs => $1::double precision / 1000)
+      AND created_at > now() - interval '30 minutes'
+    ORDER BY created_at LIMIT 20
+  `, [delayMs()]);
+  let accepted = 0;
+  for (const ride of rows) {
+    try {
+      if (await acceptAsDemo(pool, ride.id, ride.vehicle_type)) {
+        accepted += 1;
+        console.log(`demo driver accepted waiting ride ${ride.id} (${ride.vehicle_type ?? 'auto'})`);
+      }
+    } catch (error) {
+      console.error(`demo driver could not accept ride ${ride.id}`, error?.code ?? error?.message);
+    }
+  }
+  return accepted;
+}
+
+function startDemoSweeper(pool, everyMs = 4000) {
+  if (!enabled()) return null;
+  console.log(`demo driver ON: accepting rides ${delayMs()} ms after booking`);
+  const timer = setInterval(() => {
+    sweepWaitingRides(pool).catch((error) => console.error('demo sweep failed', error?.code ?? error?.message));
+  }, everyMs);
+  timer.unref?.();
+  return timer;
+}
+
+module.exports = { scheduleDemoAccept, acceptAsDemo, ensureDemoDriver, sweepWaitingRides, startDemoSweeper };

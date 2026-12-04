@@ -1,5 +1,6 @@
 const { Pool } = require('pg');
 const { createApp } = require('./app');
+const { startDemoSweeper } = require('./routes/demo-driver');
 
 const { DATABASE_URL, PORT = '3000', ENABLE_DB_CHECK } = process.env;
 if (!DATABASE_URL) {
@@ -26,6 +27,8 @@ const app = createApp({
   enableDbCheck: ENABLE_DB_CHECK === 'true' && process.env.NODE_ENV !== 'production',
 });
 const server = app.listen(port, () => console.log(`Listening on port ${port}`));
+// Test driver (only when ENABLE_DEMO_DRIVER=true): picks up any ride left waiting.
+startDemoSweeper(pool);
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.once(signal, () => {
     server.close(async () => {
